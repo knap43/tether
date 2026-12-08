@@ -94,7 +94,21 @@ B = daemon("B", 52391, {"display": "Pixel 8", "device_type": "phone"})
 C = daemon("C", 52491, {"display": "Graphene test phone", "device_type": "phone"})
 ctl(A, "status")
 ctl(B, "status")
-D = daemon("D", 52591, {"display": "thinkpad", "shares": {"Home": str(ROOT)}})
+library = ROOT / "Films"
+for rel in ("Arrival (2016).mkv", "Blade Runner 2049.mkv", "Severance/Severance s01e01.mkv",
+            "Severance/Severance s01e02.mkv", "Severance/Severance s01e03.mkv"):
+    (library / rel).parent.mkdir(parents=True, exist_ok=True)
+    (library / rel).write_bytes(b"x")
+tunes = ROOT / "Tunes"
+for rel in ("Boards of Canada/Music Has the Right/01 Wildlife Analysis.flac", "Boards of Canada/Music Has the Right/02 An Eagle in Your Mind.flac", "Loose track.mp3"):
+    (tunes / rel).parent.mkdir(parents=True, exist_ok=True)
+    (tunes / rel).write_bytes(b"x")
+(ROOT / "D" / "data").mkdir(parents=True)
+(ROOT / "D" / "data" / "movie_progress.json").write_text(json.dumps({
+    "Severance/Severance s01e02.mkv": {"position": 1260, "length": 3300, "finished": False, "at": time.time()},
+    "Arrival (2016).mkv": {"position": 6900, "length": 6960, "finished": True, "at": time.time() - 99}}))
+D = daemon("D", 52591, {"display": "thinkpad", "shares": {"Home": str(ROOT)}, "movies_dir": str(library),
+                        "music_dir": str(tunes)})
 ctl(C, "status")
 ctl(D, "status")
 pair(A, B, 52391)
@@ -192,6 +206,27 @@ def scenario():
     win.call("share_remove", name="Projects")
     assert wait_for(lambda: "Projects" not in win.status["shares"]), "share remove failed"
     results.append("remove share")
+    # Another computer's films and music, browsed here.
+    d_id = next(d["id"] for d in win.status["devices"] if d["name"] == "thinkpad")
+    from tether.gui import LibraryDialog
+
+    lib = LibraryDialog(win, next(d for d in win.status["devices"] if d["id"] == d_id))
+    lib.present(win)
+    assert wait_for(lambda: lib.body.get_first_child() is not None and lib.where.get_label()), "library did not load"
+    wait_for(lambda: False, 0.5)
+    shot(win, "library-movies")
+    lib.open_folder("Severance")
+    assert wait_for(lambda: lib.where.get_label() == "Severance"), "folder did not open"
+    wait_for(lambda: False, 0.3)
+    shot(win, "library-folder")
+    lib.search.set_text("blade")
+    assert wait_for(lambda: lib.where.get_label() == "Search results"), "search did not run"
+    lib.tabs["music"].set_active(True)
+    assert wait_for(lambda: lib.where.get_label() == "Tunes"), "music did not load"
+    wait_for(lambda: False, 0.3)
+    shot(win, "library-music")
+    lib.close()
+    results.append("another computer's library")
     ctl(A, "notify", device=b_id, title="x")  # B is a Python stand-in; it should refuse cleanly
     win.stack.set_visible_child_name("devices")
     wait_for(lambda: False, 0.5)

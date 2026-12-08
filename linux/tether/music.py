@@ -50,7 +50,7 @@ def resolve(root: Path, path) -> Path:
     return target
 
 
-def _is_track(p: Path) -> bool:
+def is_track(p: Path) -> bool:
     return p.suffix.lower() in AUDIO_EXTS and not p.name.startswith(".")
 
 
@@ -58,7 +58,7 @@ def _order(name: str):
     return [int(part) if part.isdigit() else part.casefold() for part in re.split(r"(\d+)", name)]
 
 
-def list_folder(root: Path, path, keep=_is_track) -> list[dict]:
+def list_folder(root: Path, path, keep=is_track) -> list[dict]:
     """Folders first, then the files worth showing; everything else is left out."""
     folder = resolve(root, path)
     if not folder.is_dir():
@@ -113,7 +113,7 @@ def search(root: Path, query) -> list[dict]:
         dirs[:] = keep
         for name in files:
             full = Path(base, name)
-            if not _is_track(full):
+            if not is_track(full):
                 continue
             rel = full.relative_to(real).as_posix()
             if all(w in _fold(rel) for w in words) and full.resolve().is_relative_to(real):
@@ -141,14 +141,14 @@ def make_queue(root: Path, path) -> tuple[list[str], int]:
     """What to play and where to begin: a track brings the rest of its folder, a folder everything inside it."""
     target = resolve(root, path)
     if target.is_file():
-        if not _is_track(target):
+        if not is_track(target):
             raise ProtoError("bad_request")
-        tracks = sorted((p for p in target.parent.iterdir() if p.is_file() and _is_track(p)), key=lambda p: _order(p.name))
+        tracks = sorted((p for p in target.parent.iterdir() if p.is_file() and is_track(p)), key=lambda p: _order(p.name))
         return [str(p) for p in tracks[:MAX_QUEUE]], min(tracks.index(target), MAX_QUEUE - 1)
     tracks = []
     for base, dirs, files in os.walk(target):
         dirs[:] = sorted((d for d in dirs if not d.startswith(".")), key=_order)
-        tracks += [os.path.join(base, f) for f in sorted(files, key=_order) if _is_track(Path(f))]
+        tracks += [os.path.join(base, f) for f in sorted(files, key=_order) if is_track(Path(f))]
         if len(tracks) >= MAX_QUEUE:
             break
     if not tracks:

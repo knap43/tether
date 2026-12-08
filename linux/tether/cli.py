@@ -31,11 +31,11 @@ class Ctl:
             die("the daemon is not running (systemctl --user start tether)")
         self.f = self.sock.makefile("rwb")
 
-    def call(self, cmd: str, **kw) -> dict:
+    def call(self, cmd: str, check: bool = True, **kw) -> dict:
         self.f.write(json.dumps({"cmd": cmd, **kw}).encode() + b"\n")
         self.f.flush()
         res = json.loads(self.f.readline() or b'{"ok": false, "error": "daemon closed the connection"}')
-        if not res.get("ok"):
+        if check and not res.get("ok"):
             die(res.get("error", "failed"))
         return res
 
@@ -353,6 +353,45 @@ def cmd_set(paths, args):
     Ctl(paths).call("set", key=args.key, value=value)
 
 
+def clock(seconds) -> str:
+    s = int(seconds or 0)
+    return f"{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
+
+
+def cmd_stream(paths, args):
+    ctl = Ctl(paths)
+    if args.stop:
+        ctl.call("library_stop")
+        return
+    if args.search:
+        if args.lib != "movies":
+            die("only movies can be searched")
+        entries = ctl.call("library_search", device=args.device, query=args.search)["entries"]
+    else:
+        res = ctl.call("library_list", check=False, device=args.device, lib=args.lib, path=args.path or "/")
+        if not res.get("ok") and str(res.get("error", "")).startswith("is_file"):
+            played = ctl.call("library_play", device=args.device, lib=args.lib, path=args.path,
+                              resume=not args.restart)
+            where = f" from {clock(played['start'])}" if played.get("start") else ""
+            print(f"playing{where}; {played['count']} in the queue")
+            return
+        if not res.get("ok"):
+            die(res.get("error", "failed"))
+        entries = res["entries"]
+        for e in res.get("continue", []):
+            print(f"▶ {e['path']}  ({clock(e['position'])} of {clock(e['length'])})")
+        if res.get("continue"):
+            print()
+    folder = (args.path or "").strip("/")
+    for e in entries:
+        path = e.get("path") or (f"{folder}/{e['name']}" if folder else e["name"])
+        state = ("  (watched)" if e.get("finished") else
+                 f"  ({clock(e['position'])} of {clock(e.get('length'))})" if e.get("position") else "")
+        print(f"{path}/" if e["dir"] else f"{path}{state}")
+    if not entries:
+        print("(nothing here)")
+
+
 def cmd_sidebar(paths, args):
     ctl = Ctl(paths)
     if args.action in ("add", "remove"):
@@ -511,9 +550,20 @@ def main(argv=None):
     p.add_argument("ifname", nargs="?")
     p.set_defaults(fn=cmd_wol)
 
+    p = sub.add_parser("stream", help="play another computer's music or movies here",
+                       description="Lists a folder of another computer's Music or Movies folder, or plays a track "
+                                   "or film from it here in mpv. A film opens where it was left.")
+    p.add_argument("device", help="a paired computer's name or id")
+    p.add_argument("lib", choices=["music", "movies"])
+    p.add_argument("path", nargs="?", help="a folder to list, or a file to play")
+    p.add_argument("--search", metavar="WORDS", help="find movies anywhere in the folder")
+    p.add_argument("--restart", action="store_true", help="start a film over instead of resuming it")
+    p.add_argument("--stop", action="store_true", help="stop what's streaming here")
+    p.set_defaults(fn=cmd_stream)
+
     p = sub.add_parser("set", help="change a setting: name, clipboard, download_dir, scan_interval, "
                                    "remote_shell, command_timeout, notifications, phone_audio, phone_screen, "
-                                   "screen_sync_ms, phone_play, phone_remote, music_dir, movies_dir")
+                                   "screen_sync_ms, phone_play, phone_remote, music_dir, movies_dir, media_stream")
     p.add_argument("key")
     p.add_argument("value")
     p.set_defaults(fn=cmd_set)

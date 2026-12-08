@@ -1,5 +1,6 @@
 package dev.tether.app
 
+import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
@@ -34,7 +35,7 @@ import dev.tether.core.musicPlay
 import dev.tether.core.musicSearch
 import java.io.IOException
 
-/** The computer's Music folder: browse or search it here, and it plays there. */
+/** The computer's Music folder: browse or search it here, and it plays there, or streams to this phone. */
 class MusicActivity : AppCompatActivity() {
     private lateinit var node: Node
     private lateinit var peer: String
@@ -104,6 +105,12 @@ class MusicActivity : AppCompatActivity() {
             },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 setMargins(ui.dp(12), 0, ui.dp(12), ui.dp(8))
+            },
+        )
+        content.addView(
+            PlayHere.chooser(ui, StreamPlayback.MUSIC, node.peers.get(peer)?.name ?: "Computer"),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(ui.dp(12), 0, ui.dp(12), ui.dp(4))
             },
         )
         message = ui.help("").apply {
@@ -185,7 +192,16 @@ class MusicActivity : AppCompatActivity() {
     /** Where an entry lives: a search result carries its whole path, a listed one is in the open folder. */
     private fun where(e: MusicEntry) = if (e.path.isNotEmpty()) "/" + e.path else path.trimEnd('/') + "/" + e.name
 
-    private fun play(target: String) = node.pool.execute {
+    private fun play(target: String) {
+        if (PlayHere.get(this, StreamPlayback.MUSIC)) {
+            StreamPlayback.play(this, peer, StreamPlayback.MUSIC, target, resume = false)
+            startActivity(Intent(this, StreamActivity::class.java))
+        } else {
+            playThere(target)
+        }
+    }
+
+    private fun playThere(target: String) = node.pool.execute {
         try {
             node.musicPlay(peer, target)
             main.post { if (!isDestroyed) controls.refresh() }

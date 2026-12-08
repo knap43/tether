@@ -9,6 +9,7 @@ import shutil
 import subprocess
 from urllib.parse import quote, urlsplit
 
+from .channel import StreamAborted
 from .errors import ProtoError
 from .mpvcontrol import MpvControl
 from .phonescreen import display_env, mpv_look, proxy_env
@@ -74,13 +75,13 @@ def open_in_browser(url: str) -> bool:
 
 def playlist_args(targets: list[str], resume: dict[int, float] | None) -> list[str]:
     """What to play, each file opening at its own place: `--start` alone would apply to all of them.
-    Those per-file blocks rule out mpv's `--`, so files to resume must be absolute paths, which can't pass for options."""
+    Those per-file blocks rule out mpv's `--`, so files to resume must be absolute paths or our own addresses, which can't pass for options."""
     if not resume:
         return ["--", *targets]
     args = []
     for i, target in enumerate(targets):
-        if not target.startswith("/"):
-            raise ValueError("only absolute paths can be resumed")
+        if not target.startswith(("/", "http://127.0.0.1:")):
+            raise ValueError("only absolute paths and our own addresses can be resumed")
         args += ["--{", f"--start={resume[i]}", target, "--}"] if i in resume else [target]
     return args
 
@@ -122,17 +123,24 @@ class Player(MpvControl):
             pass
 
 
-class FileServer:
-    """Serves the phone's shared files to the player over local HTTP, so that seeking just works:
-    each range the player asks for becomes a read from the phone. The address holds a secret,
-    since any local program may connect to it."""
+class RangeServer:
+    """Serves files that live elsewhere to the player over local HTTP, so that seeking just works: each
+    range the player asks for becomes reads from where they are. The address holds a secret, since any
+    local program may connect to it. Subclasses say how big a file is and how to read it."""
 
-    def __init__(self, channel):
-        self.channel = channel
+    def __init__(self):
         self.token = secrets.token_hex(16)
         self.files: dict[str, dict] = {}
         self.runner = None
         self.port = 0
+
+    async def describe(self, f: dict) -> tuple[int, str]:
+        """The file's size and MIME type."""
+        raise NotImplementedError
+
+    def read(self, f: dict, offset: int, length: int):
+        """An async iterator over the bytes of [offset, offset + length)."""
+        raise NotImplementedError
 
     async def start(self, files: list[dict]) -> list[str]:
         from aiohttp import web
@@ -161,7 +169,10 @@ class FileServer:
         f = self.files.get(request.match_info["id"])
         if f is None:
             raise web.HTTPNotFound()
-        size = f["size"]
+        try:
+            size, mime = await self.describe(f)
+        except (ProtoError, ConnectionError):
+            raise web.HTTPBadGateway()
         offset, length, status = 0, size, 200
         try:
             rng = request.http_range
@@ -176,23 +187,48 @@ class FileServer:
                 raise web.HTTPRequestRangeNotSatisfiable(headers={"Content-Range": f"bytes */{size}"})
             offset, length, status = start, stop - start, 206
         headers = {"Content-Length": str(length), "Accept-Ranges": "bytes",
-                   "Content-Type": f.get("mime") or "application/octet-stream"}
+                   "Content-Type": mime or "application/octet-stream"}
         if status == 206:
             headers["Content-Range"] = f"bytes {offset}-{offset + length - 1}/{size}"
         resp = web.StreamResponse(status=status, headers=headers)
         if request.method == "HEAD":
             await resp.prepare(request)
             return resp
+        chunks = self.read(f, offset, length)
         try:
-            res = await self.channel.request({"t": "play_read", "id": f["id"], "offset": offset, "length": length})
+            first = await anext(chunks, b"")
         except (ProtoError, ConnectionError):
+            await chunks.aclose()
             raise web.HTTPBadGateway()
-        inc = res["_in"]
         try:
             await resp.prepare(request)
-            async for chunk in inc.chunks():
+            if first:
+                await resp.write(first)
+            async for chunk in chunks:
                 await resp.write(chunk)
+        except (ProtoError, StreamAborted) as e:  # the headers are out; all that's left is to stop short
+            log.info("stopped serving %s: %s", f["name"], e)
+        finally:
+            await chunks.aclose()
+        return resp
+
+
+class FileServer(RangeServer):
+    """The phone's shared files, each range read from the phone in one request."""
+
+    def __init__(self, channel):
+        super().__init__()
+        self.channel = channel
+
+    async def describe(self, f: dict) -> tuple[int, str]:
+        return f["size"], f.get("mime") or "application/octet-stream"
+
+    async def read(self, f: dict, offset: int, length: int):
+        res = await self.channel.request({"t": "play_read", "id": f["id"], "offset": offset, "length": length})
+        inc = res["_in"]
+        try:
+            async for chunk in inc.chunks():
+                yield chunk
         finally:
             if not inc.done:
                 inc.abort()
-        return resp

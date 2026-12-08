@@ -29,6 +29,7 @@ from . import phoneaudio
 from . import movies
 from . import music
 from . import phoneplay
+from . import streaming
 from . import remoteinput
 from . import phonescreen
 from .transfers import Transfer, Transfers
@@ -179,6 +180,7 @@ class Session:
         self.screen_asked = 0.0
         self.intro_sent = False  # we sent intro_ok on this (untrusted) session
         self.intro_remote = False  # the peer sent intro_ok
+        self.transcodes = streaming.Transcodes()  # our films and music it's playing, converted as it goes
 
     def info(self) -> dict:
         return {"id": self.peer_id, "name": self.name, "type": self.type, "addr": self.addr[0] if self.addr else None}
@@ -218,6 +220,7 @@ class Node:
         self.music = None  # the MusicPlayer the phone is steering
         self.movie_progress = movies.Progress(self.paths.data_dir / "movie_progress.json")
         self.play_peer = None  # the phone told about what's playing
+        self.streaming = None  # (Player, LibraryServer) while another computer's music or films play here
         self.remote = None  # (RemoteInput, session) while a phone is using the mouse and keyboard
         self.remote_input = remoteinput.RemoteInput
         self.suspend_command = ["pmset", "sleepnow"] if sys.platform == "darwin" else ["systemctl", "suspend"]
@@ -253,6 +256,7 @@ class Node:
         self.sync_desktop()
         self.spawn(self._scan_loop())
         self.spawn(self._reconnect_loop())
+        self.spawn(self._sweep_transcodes())
         self.spawn(self.desk.watch())
         if with_discovery:
             self.spawn(self.sleepwatch.watch())
@@ -329,6 +333,7 @@ class Node:
             await s.channel.run()
         finally:
             self.untrusted.discard(s)
+            self.spawn(s.transcodes.close_all())
             if self.sessions.get(s.peer_id) is s:
                 del self.sessions[s.peer_id]
                 self.emit_status()
@@ -1325,6 +1330,7 @@ class Node:
     async def _start_player(self, s, targets, title, server=None, fullscreen=True, **options) -> None:
         await self._stop_player()  # one at a time; the newest wins
         await self._stop_music()
+        await self.library_stop()
         player = phoneplay.Player(targets, title, fullscreen, **options)
         self.player = (player, server, s)
         self.play_peer = s.peer_id
@@ -1359,7 +1365,7 @@ class Node:
         return music.music_dir(self.cfg["music_dir"])
 
     async def _h_music_list(self, s, msg):
-        self._check_play()
+        self._check_library()
         root = self._music_root()
         entries = await asyncio.to_thread(music.list_folder, root, msg.get("path", "/"))
         await s.channel.reply(msg, entries=entries, root=root.name)
@@ -1374,6 +1380,7 @@ class Node:
         tracks, start = await asyncio.to_thread(music.make_queue, self._music_root(), msg.get("path"))
         await self._stop_player()
         await self._stop_music()
+        await self.library_stop()
         self.music = music.MusicPlayer(tracks, start)
         self.play_peer = s.peer_id
         await self._announce_playing()
@@ -1439,11 +1446,11 @@ class Node:
         return movies.movies_dir(self.cfg["movies_dir"])
 
     async def _h_movies_list(self, s, msg):
-        self._check_play()
+        self._check_library()
         await s.channel.reply(msg, **await asyncio.to_thread(movies.listing, self._movies_root(), msg.get("path"), self.movie_progress))
 
     async def _h_movies_search(self, s, msg):
-        self._check_play()
+        self._check_library()
         found = await asyncio.to_thread(movies.search, self._movies_root(), msg.get("query"), self.movie_progress)
         await s.channel.reply(msg, entries=found)
 
@@ -1463,6 +1470,188 @@ class Node:
         start = plan["resume"].get(plan["first"], 0)
         log.info("%s: playing film %d of %d from %d seconds", s.name, plan["first"] + 1, len(plan["files"]), start)
         await s.channel.reply(msg, start=start)
+
+    # -- the music and films streamed to a device that plays them itself ------------------------
+
+    def _check_library(self) -> None:
+        """Browsing the music and films, to play them here or to stream them."""
+        if not self.cfg["media_stream"]:
+            self._check_play()
+
+    def _check_stream(self) -> None:
+        if not self.cfg["media_stream"]:
+            raise ProtoError("denied", "streaming this computer's music and films is turned off")
+
+    def _library(self, lib) -> tuple:
+        if lib == "music":
+            return self._music_root(), music.is_track
+        if lib == "movies":
+            return self._movies_root(), movies.is_movie
+        raise ProtoError("bad_request")
+
+    def _library_file(self, msg: dict) -> Path:
+        root, keep = self._library(msg.get("lib"))
+        target = music.resolve(root, msg.get("path"))
+        if not target.is_file() or not keep(target):
+            raise ProtoError("bad_request")
+        return target
+
+    async def _sweep_transcodes(self) -> None:
+        while True:
+            await asyncio.sleep(60)
+            for s in list(self.sessions.values()):
+                await s.transcodes.close_idle()
+
+    async def _h_stream_queue(self, s, msg):
+        self._check_stream()
+        lib = msg.get("lib")
+        root, _ = self._library(lib)
+        if lib == "music":
+            tracks, first = await asyncio.to_thread(music.make_queue, root, msg.get("path"))
+            real = root.resolve()
+            items = [{"path": Path(t).relative_to(real).as_posix()} for t in tracks]
+        else:
+            plan = await asyncio.to_thread(movies.playlist, root, msg.get("path"), self.movie_progress, msg.get("resume"))
+            first = plan["first"]
+            items = [{"path": rel, **({"start": plan["resume"][i]} if i in plan["resume"] else {})}
+                     for i, rel in enumerate(plan["rels"])]
+        await s.channel.reply(msg, items=items, first=first)
+
+    async def _h_stream_open(self, s, msg):
+        self._check_stream()
+        decodes, attempt, start = msg.get("decodes"), msg.get("attempt", 0), msg.get("start", 0)
+        if ((decodes is not None and not isinstance(decodes, list)) or not isinstance(attempt, int)
+                or isinstance(start, bool) or not isinstance(start, (int, float)) or start < 0):
+            raise ProtoError("bad_request")
+        target = await asyncio.to_thread(self._library_file, msg)
+        info = await streaming.probe(str(target)) if decodes is not None else None  # mpv needs no advice
+        about = {"duration": info["duration"], **info["tags"]} if info else {}
+        how = streaming.plan(info, decodes, attempt) if shutil.which("ffmpeg") else None
+        if how is None:
+            size = (await asyncio.to_thread(target.stat)).st_size
+            await s.channel.reply(msg, mode="file", size=size, mime=streaming.mime_of(target.name), **about)
+            return
+        await s.transcodes.close_idle()
+        t = await streaming.Transcode.start(str(target), how, float(start))
+        tid = s.transcodes.add(t)
+        log.info("%s: converting %s from %d s (%s)", s.name, target.name, start,
+                 "audio" if how["kind"] == "audio" else
+                 f"video {'copied' if how['copy_video'] else 'converted'}, audio {'copied' if how['copy_audio'] else 'converted'}")
+        await s.channel.reply(msg, mode="transcode", id=tid, mime=t.mime, start=start, **about)
+
+    async def _h_stream_read(self, s, msg):
+        self._check_stream()
+        offset, length = msg.get("offset", 0), msg.get("length", streaming.MAX_READ)
+        if (not isinstance(offset, int) or not isinstance(length, int) or isinstance(offset, bool)
+                or offset < 0 or not 0 < length <= streaming.MAX_READ):
+            raise ProtoError("bad_request")
+        target = await asyncio.to_thread(self._library_file, msg)
+        f = await asyncio.to_thread(open, target, "rb")
+        with f:
+            size = os.fstat(f.fileno()).st_size
+            offset = min(offset, size)
+            length = min(length, size - offset)
+            f.seek(offset)
+            await s.channel.reply_stream(msg, file_chunks(f, length), size=size, length=length)
+
+    async def _h_stream_pull(self, s, msg):
+        self._check_stream()
+        length = msg.get("length", streaming.MAX_READ)
+        if not isinstance(length, int) or isinstance(length, bool) or not 0 < length <= streaming.MAX_READ:
+            raise ProtoError("bad_request")
+        chunks = s.transcodes.get(msg.get("id")).chunks(length)
+        try:
+            await s.channel.reply_stream(msg, chunks)
+        finally:
+            await chunks.aclose()  # a cancelled pull must still let go of the transcode
+
+    async def _h_stream_close(self, s, msg):
+        await s.transcodes.close(msg.get("id"))
+        await s.channel.reply(msg)
+
+    async def _h_movies_progress(self, s, msg):
+        self._check_stream()
+        position, length = msg.get("position"), msg.get("length", 0)
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0 for v in (position, length)):
+            raise ProtoError("bad_request")
+        _, rel = await asyncio.to_thread(movies.find, self._movies_root(), msg.get("path"))
+        self.movie_progress.note(rel, float(position), float(length) or None)
+        self.movie_progress.save()
+        await s.channel.reply(msg)
+
+    # -- another computer's music and films, played here --------------------------------------
+
+    def _library_peer(self, peer_id: str) -> Session:
+        s = self.sessions.get(peer_id)
+        if not s or not s.trusted or s.channel.closed.is_set():
+            raise ProtoError("not_found", "that device isn't connected")
+        return s
+
+    @staticmethod
+    def _answer(res: dict) -> dict:
+        return {k: v for k, v in res.items() if k not in ("t", "req", "ok")}
+
+    async def library_list(self, peer_id: str, lib: str, path: str) -> dict:
+        if lib not in ("music", "movies"):
+            raise ProtoError("bad_request")
+        s = self._library_peer(peer_id)
+        return self._answer(await s.channel.request({"t": f"{lib}_list", "path": path}))
+
+    async def library_search(self, peer_id: str, query: str) -> dict:
+        s = self._library_peer(peer_id)
+        return self._answer(await s.channel.request({"t": "movies_search", "query": query}))
+
+    async def library_play(self, peer_id: str, lib: str, path: str, resume: bool = True) -> dict:
+        """Plays a track and the rest of its folder, a whole folder, or a film and its neighbours, from another
+        computer, in mpv here. A film's progress goes back to that computer, which keeps the record."""
+        if lib not in ("music", "movies"):
+            raise ProtoError("bad_request")
+        if not phoneplay.available():
+            raise ProtoError("unsupported", "needs mpv")
+        s = self._library_peer(peer_id)
+        q = await s.channel.request({"t": "stream_queue", "lib": lib, "path": path, "resume": bool(resume)})
+        items, first = q.get("items"), q.get("first")
+        if (not isinstance(items, list) or not items or not isinstance(first, int) or not 0 <= first < len(items)
+                or not all(isinstance(i, dict) and isinstance(i.get("path"), str) for i in items)):
+            raise ProtoError("io", "the other computer sent a queue that makes no sense")
+        await self.library_stop()
+        await self._stop_player()
+        await self._stop_music()
+        server = streaming.library_server(s.channel, lib)
+        urls = await server.start([{"id": str(i), "name": it["path"].rsplit("/", 1)[-1], "path": it["path"]}
+                                   for i, it in enumerate(items)])
+        starts = {i: float(it["start"]) for i, it in enumerate(items)
+                  if isinstance(it.get("start"), (int, float)) and it["start"] > 0}
+        film = lib == "movies"
+        try:
+            player = phoneplay.Player(urls, f"{s.name} – Tether", fullscreen=film, first=first,
+                                      resume=starts or None, hold=film)
+        except Exception:
+            await server.stop()
+            raise
+        self.streaming = (player, server)
+        if film:
+            async def finish():
+                if self.streaming and self.streaming[0] is player:
+                    await self.library_stop()
+
+            progress = streaming.RemoteProgress(s.channel, self.spawn)
+            self.spawn(movies.follow(player, [it["path"] for it in items], progress, finish))
+        self.spawn(self._watch_streaming(player))
+        log.info("playing %s from %s: item %d of %d", lib, s.name, first + 1, len(items))
+        return {"start": starts.get(first, 0), "count": len(items)}
+
+    async def _watch_streaming(self, player) -> None:
+        await player.wait_exit()
+        if self.streaming and self.streaming[0] is player:
+            await self.library_stop()
+
+    async def library_stop(self) -> None:
+        if not self.streaming:
+            return
+        (player, server), self.streaming = self.streaming, None
+        await player.stop()
+        await server.stop()
 
     # -- the phone as mouse and keyboard ------------------------------------------------------
 
@@ -1626,6 +1815,8 @@ class Node:
             "phone_play": self.cfg["phone_play"],
             "phone_play_available": phoneplay.available(),
             "phone_remote": self.cfg["phone_remote"],
+            "media_stream": self.cfg["media_stream"],
+            "media_stream_convert": streaming.available(),
         }
 
 

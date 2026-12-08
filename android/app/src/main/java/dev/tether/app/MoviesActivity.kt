@@ -36,7 +36,7 @@ import dev.tether.core.moviesSearch
 import java.io.IOException
 import java.util.Locale
 
-/** The computer's Movies folder: browse or search it here, and the chosen film plays there. */
+/** The computer's Movies folder: browse or search it here, and the chosen film plays there, or streams to this phone. */
 class MoviesActivity : AppCompatActivity() {
     private lateinit var node: Node
     private lateinit var peer: String
@@ -105,6 +105,12 @@ class MoviesActivity : AppCompatActivity() {
             },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 setMargins(ui.dp(12), 0, ui.dp(12), ui.dp(8))
+            },
+        )
+        content.addView(
+            PlayHere.chooser(ui, StreamPlayback.MOVIES, node.peers.get(peer)?.name ?: "Computer"),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(ui.dp(12), 0, ui.dp(12), ui.dp(4))
             },
         )
         message = ui.help("").apply {
@@ -178,8 +184,15 @@ class MoviesActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun play(film: MovieEntry, resume: Boolean) = request({ node.moviesPlay(peer, film.path, resume) }) {
-        startActivity(Intent(this, NowPlayingActivity::class.java).putExtra(NowPlayingActivity.EXTRA_PEER, peer))
+    private fun play(film: MovieEntry, resume: Boolean) {
+        if (PlayHere.get(this, StreamPlayback.MOVIES)) {
+            StreamPlayback.play(this, peer, StreamPlayback.MOVIES, film.path, resume)
+            startActivity(Intent(this, StreamActivity::class.java))
+            return
+        }
+        request({ node.moviesPlay(peer, film.path, resume) }) {
+            startActivity(Intent(this, NowPlayingActivity::class.java).putExtra(NowPlayingActivity.EXTRA_PEER, peer))
+        }
     }
 
     private fun <T> request(work: () -> T, done: (T) -> Unit) {

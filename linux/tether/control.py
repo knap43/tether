@@ -133,7 +133,7 @@ class ControlServer:
         if cmd == "set":
             key, value = req["key"], req["value"]
             if key not in ("name", "clipboard", "download_dir", "scan_interval", "remote_shell", "command_timeout",
-                           "notifications", "phone_audio", "phone_screen", "screen_sync_ms", "phone_play", "phone_remote", "music_dir", "movies_dir", "accept_introductions"):
+                           "notifications", "phone_audio", "phone_screen", "screen_sync_ms", "phone_play", "phone_remote", "music_dir", "movies_dir", "media_stream", "accept_introductions"):
                 raise ProtoError("bad_request", f"cannot set {key}")
             n.cfg[key] = value
             if key == "phone_audio":
@@ -238,6 +238,17 @@ class ControlServer:
             except RuntimeError as e:
                 raise ProtoError("io", str(e)) from None
             return {"connection": conn}
+        if cmd == "library_list":
+            return await n.library_list(n_resolve(n, req["device"], connected=True), str(req.get("lib")),
+                                        str(req.get("path") or "/"))
+        if cmd == "library_search":
+            return await n.library_search(n_resolve(n, req["device"], connected=True), str(req.get("query") or ""))
+        if cmd == "library_play":
+            return await n.library_play(n_resolve(n, req["device"], connected=True), str(req.get("lib")),
+                                        str(req.get("path") or ""), bool(req.get("resume", True)))
+        if cmd == "library_stop":
+            await n.library_stop()
+            return None
         if cmd == "rescan":
             await n.rescan()
             return None

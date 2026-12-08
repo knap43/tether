@@ -231,6 +231,7 @@ class TetherWindow(Adw.ApplicationWindow):
             ("notify", self.ask_notification),
             ("unpair", self.confirm_unpair),
             ("browse", lambda _id: self.browse(_id)),
+            ("library", self.open_library),
             ("sidebar-add", lambda _id: self.call("sidebar", device=_id, on=True, ok_toast="Added to the Files sidebar")),
             ("sidebar-remove", lambda _id: self.call("sidebar", device=_id, on=False,
                                                      ok_toast="Removed from the Files sidebar")),
@@ -375,6 +376,12 @@ class TetherWindow(Adw.ApplicationWindow):
                 "Links and files shared to “Play on computer”, and this computer's music, from the phone" if st.get("phone_play_available", True)
                 else "Needs mpv, which isn't installed"
             )
+            self.stream_row.set_active(bool(st.get("media_stream", True)))
+            self.stream_row.set_subtitle(
+                "Other computers and the phone play this computer's Music and Movies folders themselves"
+                if st.get("media_stream_convert", True)
+                else "Without ffmpeg, only what the device can play as it is will play"
+            )
             movies = st.get("movies_dir", "")
             self.movies_row.set_subtitle(movies if Path(movies).is_dir() else f"{movies} (not found)")
             self.movies_reset.set_visible(bool(st.get("movies_dir_custom")))
@@ -427,6 +434,9 @@ class TetherWindow(Adw.ApplicationWindow):
                     row.add_suffix(icon_button("document-send-symbolic", "Send Files…", action="win.send-files",
                                                target=d["id"]))
                     row.add_suffix(icon_button("folder-remote-symbolic", "Browse Files", action="win.browse",
+                                               target=d["id"]))
+                if media and d.get("type") != "phone":
+                    row.add_suffix(icon_button("folder-videos-symbolic", "Music and Movies", action="win.library",
                                                target=d["id"]))
                 if media and d.get("type") == "phone" and d.get("audio_ok"):
                     row.add_suffix(self._audio_toggle(d))
@@ -688,6 +698,11 @@ class TetherWindow(Adw.ApplicationWindow):
             return
         d = next((d for d in self.status["devices"] if d["id"] == device_id), None)
         self.open_remote(d["dav_url"] if d and d.get("dav_url") else self.status["dav_url"])
+
+    def open_library(self, device_id: str):
+        d = next((d for d in (self.status or {}).get("devices", []) if d["id"] == device_id), None)
+        if d:
+            LibraryDialog(self, d).present(self)
 
     # -- folders page -------------------------------------------------------------------
 
@@ -987,6 +1002,11 @@ class TetherWindow(Adw.ApplicationWindow):
         self.play_row.connect("notify::active", lambda r, _p: self._updating or self.call(
             "set", key="phone_play", value=r.get_active()))
         media.add(self.play_row)
+        self.stream_row = Adw.SwitchRow(title="Let paired devices stream music and movies",
+                                        subtitle="They play this computer's Music and Movies folders themselves")
+        self.stream_row.connect("notify::active", lambda r, _p: self._updating or self.call(
+            "set", key="media_stream", value=r.get_active()))
+        media.add(self.stream_row)
         self.movies_row = Adw.ActionRow(title="Movies folder")
         self.movies_reset = icon_button("edit-undo-symbolic", "Use ~/Movies, Else Videos", lambda: self.call(
             "set", ok_toast="Movies folder reset", key="movies_dir", value=""))
@@ -1021,6 +1041,195 @@ class TetherWindow(Adw.ApplicationWindow):
         service.add(version)
         page.add(service)
         return page
+
+
+def clock(seconds) -> str:
+    s = int(seconds or 0)
+    return f"{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
+
+
+class LibraryDialog(Adw.Dialog):
+    """Another computer's Music and Movies folders: browse them here, and what's chosen plays here, in mpv.
+    A film opens where it was left, on whichever device that was."""
+
+    def __init__(self, win: "TetherWindow", device: dict):
+        super().__init__(title=device["name"], content_width=560, content_height=680)
+        self.win, self.device = win, device["id"]
+        self.lib = "movies"
+        self.paths = {"music": "/", "movies": "/"}
+        self.query = ""
+        self.latest = 0
+        self.search_timer = 0
+
+        self.back = icon_button("go-previous-symbolic", "Back", self.go_up)
+        self.tabs = {}
+        tabs = Gtk.Box(css_classes=["linked"])
+        for lib, label in (("movies", "Movies"), ("music", "Music")):
+            b = Gtk.ToggleButton(label=label, active=lib == self.lib)
+            if self.tabs:
+                b.set_group(next(iter(self.tabs.values())))
+            b.connect("toggled", lambda btn, lib=lib: btn.get_active() and self.switch(lib))
+            tabs.append(b)
+            self.tabs[lib] = b
+        header = Adw.HeaderBar(title_widget=tabs)
+        header.pack_start(self.back)
+
+        self.search = Gtk.SearchEntry(placeholder_text="Search all movies", margin_top=6, margin_bottom=6)
+        self.search.connect("search-changed", self.on_search)
+        self.where = Gtk.Label(xalign=0, css_classes=["heading"], ellipsize=3, margin_top=6)
+        self.body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_top=6, margin_bottom=18,
+                         margin_start=12, margin_end=12)
+        for w in (self.search, self.where, self.body):
+            column.append(w)
+        scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True,
+                                      child=Adw.Clamp(maximum_size=640, child=column))
+        self.toasts = Adw.ToastOverlay(child=scroller)
+        view = Adw.ToolbarView(content=self.toasts)
+        view.add_top_bar(header)
+        self.set_child(view)
+        self.load()
+
+    # -- talking to the daemon ------------------------------------------------------------
+
+    def ask(self, cmd: str, done, **kw):
+        """Only the answer to the newest question is shown."""
+        self.latest += 1
+        asked = self.latest
+
+        def cb(res):
+            if asked != self.latest:
+                return
+            if res.get("ok"):
+                done(res)
+            else:
+                self.toast(friendly(res.get("error")))
+
+        self.win.daemon.call(cmd, cb, device=self.device, **kw)
+
+    def toast(self, text: str):
+        self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(text), timeout=4))
+
+    # -- moving about ----------------------------------------------------------------------
+
+    def switch(self, lib: str):
+        if lib != self.lib:
+            self.lib = lib
+            self.load()
+
+    def go_up(self):
+        if self.query:
+            self.search.set_text("")
+            return
+        path = self.paths[self.lib]
+        self.paths[self.lib] = path.rstrip("/").rpartition("/")[0] or "/"
+        self.load()
+
+    def open_folder(self, path: str):
+        self.paths[self.lib] = "/" + path.strip("/")
+        self.load()
+
+    def on_search(self, entry):
+        self.query = entry.get_text().strip()
+        if self.search_timer:
+            GLib.source_remove(self.search_timer)
+
+        def run():
+            self.search_timer = 0
+            self.load()
+            return False
+
+        self.search_timer = GLib.timeout_add(250, run)
+
+    def load(self):
+        movies = self.lib == "movies"
+        self.search.set_visible(movies)
+        path = self.paths[self.lib]
+        if movies and self.query:
+            self.ask("library_search", lambda res: self.show([("", res["entries"])], f"No movies match “{self.query}”"),
+                     query=self.query)
+            return
+
+        def done(res):
+            folder = path.strip("/")
+            for e in res["entries"]:
+                e.setdefault("path", f"{folder}/{e['name']}" if folder else e["name"])
+            sections = [("Continue watching", res["continue"][:3])] if res.get("continue") else []
+            sections.append(("All movies" if sections else "", res["entries"]))
+            self.show(sections, "Nothing to play in this folder", root=res.get("root"))
+
+        self.ask("library_list", done, lib=self.lib, path=path)
+
+    # -- the list ------------------------------------------------------------------------
+
+    def show(self, sections, empty: str, root: str | None = None):
+        path = self.paths[self.lib]
+        searching = self.lib == "movies" and bool(self.query)
+        self.back.set_visible(searching or path != "/")
+        self.where.set_label("Search results" if searching else path.rpartition("/")[2] if path != "/" else
+                             (root or ("Movies" if self.lib == "movies" else "Music")))
+        while (child := self.body.get_first_child()) is not None:
+            self.body.remove(child)
+        if not any(entries for _, entries in sections):
+            self.body.append(Adw.StatusPage(icon_name="folder-symbolic", title=empty, css_classes=["compact"]))
+            return
+        for heading, entries in sections:
+            if not entries:
+                continue
+            if heading:
+                self.body.append(Gtk.Label(label=heading, xalign=0, css_classes=["heading", "dim-label"]))
+            box = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"])
+            for e in entries:
+                box.append(self.row(e, show_folder=searching or heading == "Continue watching"))
+            self.body.append(box)
+
+    def row(self, e: dict, show_folder: bool) -> Adw.ActionRow:
+        row = Adw.ActionRow(title=GLib.markup_escape_text(e["name"]), activatable=True)
+        if e["dir"]:
+            row.add_prefix(Gtk.Image.new_from_icon_name("folder-symbolic"))
+            if self.lib == "music":
+                row.add_suffix(icon_button("media-playback-start-symbolic", "Play All",
+                                           lambda: self.play(e["path"], resume=False)))
+            row.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
+            row.connect("activated", lambda *_: self.open_folder(e["path"]))
+            return row
+        film = self.lib == "movies"
+        icon = "emblem-ok-symbolic" if e.get("finished") else "video-x-generic-symbolic" if film else "audio-x-generic-symbolic"
+        row.add_prefix(Gtk.Image.new_from_icon_name(icon))
+        state = ("Watched" if e.get("finished") else
+                 f"{clock(e['position'])} of {clock(e['length'])}" if e.get("position") and e.get("length") else
+                 f"Stopped at {clock(e['position'])}" if e.get("position") else "")
+        folder = e["path"].rpartition("/")[0] if show_folder else ""
+        subtitle = " · ".join(p for p in (folder, state) if p)
+        if subtitle:
+            row.set_subtitle(GLib.markup_escape_text(subtitle))
+        if film and e.get("position") and e.get("length"):
+            bar = Gtk.LevelBar(min_value=0, max_value=1, value=min(e["position"] / e["length"], 1),
+                               valign=Gtk.Align.CENTER, width_request=64)
+            row.add_suffix(bar)
+        row.connect("activated", lambda *_: self.choose(e))
+        return row
+
+    def choose(self, e: dict):
+        if self.lib != "movies" or not e.get("position"):
+            self.play(e["path"], resume=False)
+            return
+        ask = Adw.AlertDialog(heading=e["name"], body="Pick up where it was left, or watch it from the beginning?")
+        ask.add_response("over", "Start Over")
+        ask.add_response("resume", f"Resume from {clock(e['position'])}")
+        ask.set_response_appearance("resume", Adw.ResponseAppearance.SUGGESTED)
+        ask.set_default_response("resume")
+        ask.connect("response", lambda _d, r: self.play(e["path"], resume=r == "resume"))
+        ask.present(self)
+
+    def play(self, path: str, resume: bool):
+        def done(res):
+            if self.lib == "movies":
+                self.close()
+            else:
+                self.toast(f"Playing · {res['count']} in the queue" if res.get("count", 1) > 1 else "Playing")
+
+        self.ask("library_play", done, lib=self.lib, path=path, resume=resume)
 
 
 class TetherApp(Adw.Application):

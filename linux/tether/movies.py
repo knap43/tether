@@ -34,14 +34,14 @@ def movies_dir(configured: str | None = None) -> Path:
     return movies if movies.is_dir() else user_dir(None, "XDG_VIDEOS_DIR", "Videos")
 
 
-def _is_movie(p: Path) -> bool:
+def is_movie(p: Path) -> bool:
     return p.suffix.lower() in VIDEO_EXTS and not p.name.startswith(".")
 
 
 def find(root: Path, path) -> tuple[Path, str]:
     """A film the phone named: where it is, and the name its progress is logged under."""
     target = resolve(root, path)
-    if not target.is_file() or not _is_movie(target):
+    if not target.is_file() or not is_movie(target):
         raise ProtoError("bad_request")
     return target, target.relative_to(root.resolve()).as_posix()
 
@@ -58,7 +58,7 @@ def playlist(root: Path, path, progress: "Progress", resume) -> dict:
     target, _ = find(root, path)
     real = root.resolve()
     films = [p for p in target.parent.iterdir()
-             if p.is_file() and _is_movie(p) and p.resolve().is_relative_to(real)]
+             if p.is_file() and is_movie(p) and p.resolve().is_relative_to(real)]
     films.sort(key=lambda p: _film_order(p.name))
     first = next(i for i, p in enumerate(films) if p.name == target.name)
     cut = max(0, first - MAX_QUEUE // 2)
@@ -110,7 +110,7 @@ def search(root: Path, query, progress: "Progress") -> list[dict]:
         dirs[:] = [d for d in dirs if not d.startswith(".")]
         for name in files:
             full = Path(base, name)
-            if not _is_movie(full):
+            if not is_movie(full):
                 continue
             rel = full.relative_to(real).as_posix()
             folded = _fold(rel)
@@ -133,7 +133,7 @@ def listing(root: Path, path, progress: "Progress") -> dict:
     """A folder with each film's progress; the top of the library also has what's being watched."""
     if path is None:
         path = "/"
-    entries = sorted(list_folder(root, path, keep=_is_movie), key=lambda e: (not e["dir"], _film_order(e["name"])))
+    entries = sorted(list_folder(root, path, keep=is_movie), key=lambda e: (not e["dir"], _film_order(e["name"])))
     real = root.resolve()
     folder = resolve(root, path).relative_to(real).as_posix()
     for e in entries:

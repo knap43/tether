@@ -311,6 +311,39 @@ and `length`. Other films in the queue open where they were left. At the end of 
 film under an hour the next one follows; one of an hour or more ends playback.
 Refused like direct play: `denied`, `unsupported`.
 
+### Streaming (another device plays the desktop's music and films)
+
+Instead of the desktop playing them, a phone or another computer plays the music
+and movies folders itself. `lib` is `music` or `movies`, and paths are relative
+to that folder, confined to it like the rest. Everything is pulled a window of at
+most 2 MiB at a time, so a paused player just stops asking and never backs up the
+connection. All of it is refused with `denied` while the desktop has streaming
+turned off; browsing with `music_list`, `movies_list` and `movies_search` is then
+allowed only if playing on the desktop is.
+
+| request | fields | answer |
+|---|---|---|
+| `stream_queue` | `lib`, `path`, `resume` (movies) | `items`: `{"path", "start"}`, `first`: what to play and where to begin, as `music_play` and `movies_play` would; `start`, the second a film opens at, only where it isn't 0 |
+| `stream_open` | `lib`, `path`, `decodes`, `attempt`, `start` | `mode` `file` with `size` and `mime`, or `transcode` with `id`, `mime` and `start`; either with `duration`, `title`, `artist`, `album` when known |
+| `stream_read` | `lib`, `path`, `offset`, `length` (1 – 2 MiB) | `stream`, `size` (whole file), `length`, then the stream |
+| `stream_pull` | `id`, `length` (1 – 2 MiB) | `stream`, then up to `length` bytes of what the conversion wrote next; none at its end |
+| `stream_close` | `id` | — |
+| `movies_progress` | `path`, `position`, `length` (seconds) | — ; logged as if the film had played on the desktop |
+
+`decodes` lists the MIME types the device decodes, as Android's `MediaCodecList`
+names them (`video/avc`, `audio/mp4a-latm`, …); without it, as from a desktop's
+mpv, every file is sent as it is. Otherwise a file in a container Android opens
+and whose codecs it decodes is sent as it is (`file`), read with `stream_read`.
+Anything else is converted by ffmpeg as it is pulled (`transcode`): music to FLAC
+(or AAC in ADTS if the device lacks FLAC), films to MPEG-TS, copying H.264 or
+HEVC video and AAC or MP3 audio the device decodes and converting the rest to
+H.264 (at most 1080 lines) and stereo AAC. A conversion begins at `start` seconds
+and only runs forwards: to seek, the device opens another one there. A device
+that couldn't play what it was sent asks again with `attempt` 1, which always
+converts but still copies into MPEG-TS the streams that allow it, then with 2,
+which converts everything. Each device may have three conversions open; another closes its
+oldest, and one left unpulled for five minutes is closed.
+
 ### Remote input (phone → desktop)
 
 `{"t": "remote_open", "req": n}` asks to use the mouse and keyboard, answered
