@@ -73,6 +73,13 @@ if systemctl is-active --quiet firewalld 2>/dev/null; then
 elif command -v ufw >/dev/null && sudo -n ufw status 2>/dev/null | grep -q active; then
     say "ufw is active; opening Tether's ports"
     sudo ufw allow 47290/udp && sudo ufw allow 47291/tcp
+elif [ -e /etc/NIXOS ]; then
+    # NixOS's firewall drops everything unasked-for and is owned by the system configuration,
+    # so a port opened here would vanish with the next rebuild.
+    say "NixOS: other devices can't find or reach this one until its firewall lets Tether in. Add"
+    printf '        networking.firewall.allowedTCPPorts = [ 47291 ];\n'
+    printf '        networking.firewall.allowedUDPPorts = [ 47290 ];\n'
+    say "to your configuration, then run: sudo nixos-rebuild switch"
 fi
 
 case ":$PATH:" in *":$bin:"*) ;; *) say "Add $bin to your PATH to use the tether command";; esac
